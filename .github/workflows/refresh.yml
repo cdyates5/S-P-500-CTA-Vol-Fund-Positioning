@@ -2,18 +2,18 @@ name: Refresh dashboards
 
 on:
   schedule:
-    # Friday 23:00 UTC — ~2-3h after the US cash close (16:00 ET) in both EDT and EST,
-    # leaving time for Yahoo/FRED to post Friday's end-of-day bar before the run fetches it.
-    # NB: GitHub cron is UTC and does not observe daylight saving, so the gap to the close
-    # shifts between 3h (summer/EDT) and 2h (winter/EST) across the year — always post-close.
-    - cron: '0 23 * * 5'
-  workflow_dispatch: {}        # allow manual "Run workflow" from the Actions tab
+    # Fri 23:17 UTC: 2-3h after the US cash close (16:00 ET) in both EDT and EST (GitHub cron is UTC
+    # and ignores daylight saving). The odd minute is deliberate: GitHub delays or drops scheduled
+    # jobs that queue at the top of the hour.
+    - cron: '17 23 * * 5'
+    # Backup: Sat 03:43 UTC. Same idempotent rebuild; only matters if Friday's run was dropped or
+    # the data source was down at the time.
+    - cron: '43 3 * * 6'
+  workflow_dispatch: {}        # manual "Run workflow" button on the Actions tab
 
-# permissions required to publish to GitHub Pages from the workflow
+# least privilege by default; each job below asks for exactly what it needs
 permissions:
   contents: read
-  pages: write
-  id-token: write
 
 # never run two deploys at once; let an in-progress deploy finish
 concurrency:
@@ -23,29 +23,96 @@ concurrency:
 jobs:
   build-deploy:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
     environment:
       name: github-pages
       url: ${{ steps.deploy.outputs.page_url }}
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Set up Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v6
         with:
           python-version: '3.12'
 
       - name: Install dependencies
         run: pip install -r requirements.txt
 
-      - name: Build dashboards (fetch fresh data, regenerate HTML)
+      # Fetches fresh data, rebuilds both dashboards, and FAILS (nothing deployed, previous version
+      # stays live) if the newest bar is more than 5 days old.
+      - name: Build dashboards
         run: python build.py
 
       - name: Upload Pages artifact
-        uses: actions/upload-pages-artifact@v3
+        uses: actions/upload-pages-artifact@v5
         with:
           path: public
 
       - name: Deploy to GitHub Pages
         id: deploy
-        uses: actions/deploy-pages@v4
+        uses: actions/deploy-pages@v5
+
+  # GitHub silently pauses scheduled workflows in a public repo after 60 days with no repository
+  # activity, and a workflow run itself does not count as activity. This job generates some every
+  # week, and runs even when the build above failed so the schedule can't lapse while a data feed
+  # is down.
+  keepalive:
+    needs: build-deploy
+    if: ${{ !cancelled() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+      actions: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v6
+
+      # Re-enables this workflow every run. Cheap no-op while it is enabled; the file name below must
+      # match this file's name.
+      - name: Re-enable this workflow
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api --method PUT "repos/${GITHUB_REPOSITORY}/actions/workflows/refresh.yml/enable"
+
+      # One tiny commit per ISO week (the Saturday backup run finds the file unchanged and skips).
+      - name: Heartbeat commit
+        continue-on-error: true
+        env:
+          RESULT: ${{ needs.build-deploy.result }}
+        run: |
+          set -euo pipefail
+          mkdir -p status
+          {
+            echo "iso_week: $(date -u +%G-W%V)"
+            echo "build_and_deploy: ${RESULT}"
+          } > status/heartbeat.txt
+
+          if git ls-files --error-unmatch status/heartbeat.txt >/dev/null 2>&1 \
+             && git diff --quiet -- status/heartbeat.txt; then
+            echo "Heartbeat already recorded for this week - nothing to commit."
+            exit 0
+          fi
+
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add status/heartbeat.txt
+          git commit -m "chore: weekly heartbeat (${RESULT}) [skip ci]"
+
+          for attempt in 1 2 3; do
+            if git push origin "HEAD:${GITHUB_REF_NAME}"; then
+              echo "Heartbeat pushed."
+              exit 0
+            fi
+            echo "Push rejected (attempt ${attempt}/3); rebasing and retrying"
+            git pull --rebase origin "${GITHUB_REF_NAME}"
+            sleep $((attempt * 3))
+          done
+          echo "::warning::Heartbeat commit could not be pushed (protected branch?). GitHub may pause the schedule after 60 days without other repo activity."
+          exit 1
